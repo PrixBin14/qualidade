@@ -1,0 +1,6 @@
+{
+  "name": "qualidade-prixbin",
+  "private": true,
+  "//": "Marca esta pasta como CommonJS. O package.json do site usa type:module, e os scripts de teste usam require().",
+  "type": "commonjs"
+}

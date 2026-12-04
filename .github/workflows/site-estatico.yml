@@ -1,0 +1,168 @@
+# Padrão de qualidade Prix&Bin — workflow reutilizável para sites estáticos.
+# Cada site chama este arquivo em vez de carregar a própria cópia dos testes.
+# Reprova a entrega se qualquer verificação do nível mínimo falhar.
+#
+# Como usar: veja o README deste repositório.
+# Desenvolvido por Prix&Bin Webdesign
+name: Qualidade Prix&Bin (site estático)
+
+on:
+  workflow_call:
+    inputs:
+      paginas:
+        description: 'Páginas testadas, separadas por vírgula. Ex.: "/,/contato/,/sobre/"'
+        required: true
+        type: string
+      modo:
+        description: 'producao (padrão) ou demo. Em demo, o noindex é esperado e não reprova.'
+        required: false
+        type: string
+        default: producao
+      node:
+        description: "Versão do Node usada para compilar o site."
+        required: false
+        type: string
+        default: "22.x"
+      comando-build:
+        description: 'Comando que compila o site. Vazio ("") para sites sem build.'
+        required: false
+        type: string
+        default: npm run build
+      pasta-build:
+        description: "Pasta com o site pronto, que vai pro servidor."
+        required: false
+        type: string
+        default: dist
+      htaccess:
+        description: 'Caminho do .htaccess conferido na camada B. Vazio ("") para não conferir.'
+        required: false
+        type: string
+        default: public/.htaccess
+      capturas:
+        description: "Guardar capturas de 390 e 1280 px junto do relatório."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  qualidade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      PAGINAS: ${{ inputs.paginas }}
+      MODO: ${{ inputs.modo }}
+      BASE: http://127.0.0.1:8080
+
+    steps:
+      # O site primeiro, na raiz. Os testes depois, numa subpasta — nessa ordem,
+      # porque o checkout da raiz limpa a pasta antes de baixar.
+      - name: Baixar o site
+        uses: actions/checkout@v4
+
+      - name: Baixar os testes do padrão Prix&Bin
+        uses: actions/checkout@v4
+        with:
+          repository: PrixBin14/qualidade
+          ref: main
+          path: _qualidade
+
+      - name: Preparar o Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node }}
+          cache: npm
+
+      - name: Instalar dependências do site
+        if: hashFiles('package-lock.json') != ''
+        run: npm ci
+
+      # ---------- Camada A: código e dependências ----------
+      - name: A4 · Vulnerabilidades em dependências de produção
+        if: hashFiles('package-lock.json') != ''
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: A3 · Build
+        if: inputs.comando-build != ''
+        run: ${{ inputs.comando-build }}
+
+      - name: A9 · CSP x código gerado
+        run: |
+          set -o pipefail
+          PASTA='${{ inputs.pasta-build }}'
+          FALHOU=0
+          # <script> sem src=, que a CSP script-src 'self' bloqueia
+          ACHOU=$(grep -rlP '<script(?![^>]*\ssrc=)' --include='*.html' "$PASTA" || true)
+          [ -n "$ACHOU" ] && { echo "::error::<script> embutido (a CSP não permite inline): $ACHOU"; FALHOU=1; }
+          # <style> ou style="", que a CSP style-src 'self' bloqueia
+          ACHOU=$(grep -rl '<style' --include='*.html' "$PASTA" || true)
+          [ -n "$ACHOU" ] && { echo "::error::<style> embutido (a CSP não permite inline): $ACHOU"; FALHOU=1; }
+          # imagem em data: URI, que a CSP img-src 'self' bloqueia
+          ACHOU=$(grep -rl 'data:image' "$PASTA" --include='*.css' --include='*.html' || true)
+          [ -n "$ACHOU" ] && { echo "::error::imagem em data: URI (a CSP img-src 'self' bloqueia): $ACHOU"; FALHOU=1; }
+          [ $FALHOU -eq 0 ] && echo "ok: nada embutido, nada em data: URI"
+          exit $FALHOU
+
+      # ---------- Camada B: servidor ----------
+      - name: B1b · Cabeçalhos de segurança no .htaccess
+        if: inputs.htaccess != ''
+        run: |
+          ARQ='${{ inputs.htaccess }}'
+          [ -f "$ARQ" ] || { echo "::error::não achei $ARQ"; exit 1; }
+          FALTOU=0
+          for h in Strict-Transport-Security Content-Security-Policy X-Frame-Options \
+                   X-Content-Type-Options Referrer-Policy Permissions-Policy \
+                   Cross-Origin-Opener-Policy; do
+            grep -qi "$h" "$ARQ" || { echo "::error::falta $h no .htaccess"; FALTOU=1; }
+          done
+          grep -qi 'Options -Indexes' "$ARQ" || { echo "::error::falta Options -Indexes"; FALTOU=1; }
+          grep -qi 'unsafe-inline' "$ARQ" && { echo "::error::CSP com unsafe-inline"; FALTOU=1; }
+          exit $FALTOU
+
+      # ---------- ferramentas de teste ----------
+      # Instaladas na raiz de propósito: os scripts ficam em _qualidade/scripts/
+      # e o Node sobe as pastas até achar o node_modules da raiz.
+      - name: Instalar as ferramentas de teste
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.63.0 axe-core@4.14.1
+          npx playwright install --with-deps chromium
+
+      - name: Subir o site num servidor local
+        run: |
+          node _qualidade/scripts/servidor.js '${{ inputs.pasta-build }}' 8080 &
+          for i in $(seq 1 20); do
+            curl -sf -o /dev/null "$BASE/" && break
+            sleep 1
+          done
+          curl -sf -o /dev/null "$BASE/" || { echo "::error::o servidor não subiu"; exit 1; }
+
+      # ---------- Camadas C, E, G ----------
+      - name: C1, C2, C7 · Acessibilidade, teclado e rolagem lateral
+        run: EXTRA="$PAGINAS,/404.html" node _qualidade/scripts/a11y-paginas.js
+
+      - name: E1, G4 · SEO, Open Graph e links quebrados
+        run: node _qualidade/scripts/seo-paginas.js
+
+      - name: C8, C9, C10, D5, D6, D7, F8, G9 · Verificações extras
+        run: node _qualidade/scripts/extras-paginas.js
+
+      # ---------- G6: capturas para olhar a tela (item G8) ----------
+      - name: G6 · Capturas de 390 e 1280 px
+        if: always() && inputs.capturas
+        run: |
+          # se o build falhou, o servidor não subiu: sai limpo em vez de quebrar
+          curl -sf -o /dev/null "$BASE/" || { echo "servidor fora do ar, pulando as capturas"; exit 0; }
+          mkdir -p qualidade-relatorio
+          SAIDA=qualidade-relatorio node _qualidade/scripts/capturas.js
+
+      - name: Guardar o relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualidade-relatorio
+          path: qualidade-relatorio/
+          retention-days: 30
+          if-no-files-found: ignore
